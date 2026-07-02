@@ -1,0 +1,9 @@
+{
+  "id": "companion-translator",
+  "name": "伴生译文·整篇翻译",
+  "version": "0.1.0",
+  "minAppVersion": "1.4.0",
+  "description": "把当前 md 整篇调用大语言模型翻译，生成同目录的伴生译文 md。按字数分块（默认5000字）先切后译，防止AI概括压缩；提示词模板可新建/编辑/保存/切换。支持 Claude 与 OpenAI 兼容接口，API Key 自配、只存本地。",
+  "author": "yangrui (with Claude Code)",
+  "isDesktopOnly": false
+}
