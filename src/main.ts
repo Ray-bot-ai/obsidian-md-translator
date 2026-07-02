@@ -51,6 +51,7 @@ interface TranslatorSettings {
   models: Record<string, string>;
   customBaseUrl: string;
   chunkChars: number;         // 每块最大字数
+  concurrency: number;        // 并发块数
   maxTokens: number;          // 单次回复上限
   suffix: string;             // 伴生文件后缀，如 "译文" → 原名.译文.md
   templates: Template[];
@@ -63,6 +64,7 @@ const DEFAULT_SETTINGS: TranslatorSettings = {
   models: {},
   customBaseUrl: "",
   chunkChars: 5000,
+  concurrency: 3,
   maxTokens: 8000,
   suffix: "译文",
   templates: [{ name: DEFAULT_TEMPLATE_NAME, body: DEFAULT_TEMPLATE_BODY }],
@@ -114,6 +116,37 @@ function splitIntoChunks(text: string, max: number): Chunk[] {
   }
   flush();
   return chunks;
+}
+
+// 并发池：最多 concurrency 个同时跑，结果按原下标回填（保证顺序）；
+// 任一块失败就停止派发新任务，并抛出「第几块失败」。onDone 报告已完成数量。
+async function runPool<T, R>(
+  items: T[], concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+  onDone: (completed: number) => void,
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0, completed = 0;
+  let failure: { i: number; e: any } | null = null;
+  const runner = async () => {
+    while (true) {
+      if (failure) return;
+      const i = next++;
+      if (i >= items.length) return;
+      try {
+        results[i] = await worker(items[i], i);
+      } catch (e) {
+        if (!failure) failure = { i, e };
+        return;
+      }
+      completed++;
+      onDone(completed);
+    }
+  };
+  const n = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(Array.from({ length: n }, () => runner()));
+  if (failure) throw new Error(`第 ${failure.i + 1}/${items.length} 块失败：${failure.e?.message || failure.e}`);
+  return results;
 }
 
 // 分离源文件开头的 YAML frontmatter，不参与翻译。
@@ -182,23 +215,20 @@ export default class TranslatorPlugin extends Plugin {
     const sys = this.activeTemplateBody();
 
     this.running = true;
+    const conc = Math.max(1, this.settings.concurrency);
     const notice = new Notice(`翻译中… 0/${chunks.length} 块`, 0);
-    const outParts: string[] = [];
+    let outParts: string[];
     try {
-      for (let i = 0; i < chunks.length; i++) {
-        notice.setMessage(`翻译中… ${i + 1}/${chunks.length} 块（${def.label}）`);
-        let out: string;
-        try {
-          out = await this.callLLM(sys, chunks[i].text);
-        } catch (e: any) {
-          throw new Error(`第 ${i + 1}/${chunks.length} 块失败：${e?.message || e}`);
-        }
-        outParts.push((i === 0 ? "" : chunks[i].sep) + out.trim());
-      }
+      const results = await runPool(
+        chunks, conc,
+        (c) => this.callLLM(sys, c.text),
+        (done) => notice.setMessage(`翻译中… ${done}/${chunks.length} 块完成（并发 ${conc}，${def.label}）`),
+      );
+      outParts = results.map((out, i) => (i === 0 ? "" : chunks[i].sep) + (out || "").trim());
     } catch (e: any) {
       notice.hide();
       this.running = false;
-      new Notice("翻译中断：" + (e?.message || String(e)), 8000);
+      new Notice("翻译中断：" + (e?.message || String(e)), 10000);
       return;
     }
 
@@ -366,6 +396,12 @@ class TranslatorSettingTab extends PluginSettingTab {
       .setDesc("先按此字数在段落边界切块再逐块翻译，防止整篇被概括压缩。默认 5000。")
       .addSlider((sl) => sl.setLimits(1000, 12000, 500).setValue(s.chunkChars).setDynamicTooltip()
         .onChange(async (v) => { s.chunkChars = v; await this.plugin.saveSettings(); }));
+
+    new Setting(containerEl)
+      .setName("并发块数")
+      .setDesc("同时翻译几块。越大越快，但太高会撞供应商限流(429)。建议 2–4；不确定就用 3。设 1 即顺序翻译。")
+      .addSlider((sl) => sl.setLimits(1, 8, 1).setValue(s.concurrency).setDynamicTooltip()
+        .onChange(async (v) => { s.concurrency = v; await this.plugin.saveSettings(); }));
 
     new Setting(containerEl)
       .setName("单次回复上限 (max_tokens)")
